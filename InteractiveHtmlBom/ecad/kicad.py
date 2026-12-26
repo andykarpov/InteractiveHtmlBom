@@ -11,6 +11,12 @@ from ..core.config import Config
 from ..core.fontparser import FontParser
 
 
+# sneaky monkeypatch to work around
+# https://gitlab.com/kicad/code/kicad/-/work_items/25423
+if not hasattr(pcbnew.SwigPyIterator, 'next'):
+    setattr(pcbnew.SwigPyIterator, 'next', lambda o: next(o))
+
+
 KICAD_VERSION = [5, 1, 0]
 
 if hasattr(pcbnew, 'Version'):
@@ -263,6 +269,9 @@ class PcbnewParser(EcadParser):
 
         for i in range(poly.OutlineCount()):
             result.append(self.parse_line_chain(poly.Outline(i)))
+            if hasattr(poly, "HoleCount"):
+                for j in range(poly.HoleCount(i)):
+                    result.append(self.parse_line_chain(poly.Hole(i, j)))
 
         return result
 
@@ -270,6 +279,17 @@ class PcbnewParser(EcadParser):
         # type: (pcbnew.PCB_TEXT) -> dict
         if not d.IsVisible() and d.GetClass() not in ["PTEXT", "PCB_TEXT"]:
             return None
+        if (hasattr(d, "IsKnockout") and d.IsKnockout()
+                and hasattr(d, "GetEffectiveShape")):
+            shape = d.GetEffectiveShape()
+            if (shape and hasattr(shape, "Cast")
+                    and hasattr(pcbnew, "SH_POLY_SET")
+                    and shape.Type() == pcbnew.SH_POLY_SET):
+                polygons = self.parse_poly_set(shape.Cast())
+                if polygons:
+                    return {
+                        "polygons": polygons
+                    }
         pos = self.normalize(d.GetPosition())
         if hasattr(d, "GetTextThickness"):
             thickness = d.GetTextThickness() * 1e-6
@@ -372,6 +392,21 @@ class PcbnewParser(EcadParser):
             "svgpath": svgpath
         }
 
+    def parse_barcode(self, d):
+        # type: (pcbnew.BOARD_ITEM) -> dict
+        if hasattr(d, "GetPolyShape"):
+            polygons = self.parse_poly_set(d.GetPolyShape())
+            if not polygons:
+                return None
+            return {
+                "type": "polygon",
+                "pos": [0, 0],
+                "angle": 0,
+                "polygons": polygons,
+                "filled": 1,
+            }
+        return None
+
     def parse_drawing(self, d):
         # type: (pcbnew.BOARD_ITEM) -> list
         result = []
@@ -387,6 +422,8 @@ class PcbnewParser(EcadParser):
                 s = self.parse_text(d.Text())
             else:
                 s = self.parse_text(d)
+        elif d.GetClass() in ["BARCODE", "PCB_BARCODE"]:
+            s = self.parse_barcode(d)
         else:
             self.logger.info("Unsupported drawing class %s, skipping",
                              d.GetClass())
